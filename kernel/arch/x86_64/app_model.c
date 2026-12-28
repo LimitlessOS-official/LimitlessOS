@@ -1,12 +1,15 @@
 #include "app_model_x64.h"
 
 #include "capability_x64.h"
+#include "console_x64.h"
 #include "launch_x64.h"
+#include "network_socket_x64.h"
 #include "persona_audit_x64.h"
 #include "persona_x64.h"
 #include "principal_x64.h"
 #include "process_x64.h"
 #include "services.h"
+#include "syscall_x64.h"
 
 #define APP64_DESCRIPTOR_AUTH_NETWORK 0x00000020u
 #define APP64_DESCRIPTOR_AUTH_CONSOLE 0x00000040u
@@ -30,6 +33,7 @@ struct app_model64_native_record
     u32 entry_selectors;
     u32 entry_rflags;
     u32 map_token;
+    u32 console_capability;
     u32 network_capability;
     u32 socket_handle;
     u32 recv_bytes;
@@ -134,8 +138,9 @@ static void app_model64_reset_native(void)
     g_native_app.entry_selectors = 0u;
     g_native_app.entry_rflags = 0u;
     g_native_app.map_token = 0u;
+    g_native_app.console_capability = CAPABILITY64_INVALID_HANDLE;
     g_native_app.network_capability = CAPABILITY64_INVALID_HANDLE;
-    g_native_app.socket_handle = 0u;
+    g_native_app.socket_handle = NETWORK_SOCKET64_INVALID_HANDLE;
     g_native_app.recv_bytes = 0u;
     g_native_app.exit_result = 0u;
     g_native_app.exit_aux = 0u;
@@ -838,6 +843,11 @@ u32 app_model64_stage_native_app(
     u32 index;
     u32 descriptor_format;
 
+    if (g_app_model64_active != 0u)
+    {
+        return 0u;
+    }
+
     app_model64_reset_native();
     g_native_app.flags = APP64_NETHELLO_FLAG_REQUESTED;
     g_native_app.owner_id = owner_id;
@@ -947,7 +957,8 @@ u32 app_model64_stage_nethello(
 
 u32 app_model64_begin_nethello_user(void)
 {
-    if ((g_native_app.state != APP64_NETHELLO_STATE_READY)
+    if ((g_app_model64_active != 0u)
+        || (g_native_app.state != APP64_NETHELLO_STATE_READY)
         || ((g_native_app.flags & APP64_NETHELLO_FLAG_MAPPED) == 0u)
         || (g_native_app.owner_id != PRINCIPAL64_ID_CONSOLE_CLIENT))
     {
@@ -961,19 +972,99 @@ u32 app_model64_begin_nethello_user(void)
 
 void app_model64_end_nethello_user(void)
 {
+    if (g_app_model64_active == 0u)
+    {
+        return;
+    }
+
+    /* Release only resources minted for this launch, not the shell's handles.
+     * Keep the historical flags for the verification/reporting path. */
+    if (g_native_app.socket_handle != NETWORK_SOCKET64_INVALID_HANDLE)
+    {
+        (void)network_socket64_close(g_native_app.socket_handle, g_app_model64_active_owner);
+        g_native_app.socket_handle = NETWORK_SOCKET64_INVALID_HANDLE;
+    }
+    if (g_native_app.network_capability != CAPABILITY64_INVALID_HANDLE)
+    {
+        (void)capability64_revoke(g_native_app.network_capability, g_app_model64_active_owner);
+        g_native_app.network_capability = CAPABILITY64_INVALID_HANDLE;
+    }
+    if (g_native_app.console_capability != CAPABILITY64_INVALID_HANDLE)
+    {
+        (void)capability64_revoke(g_native_app.console_capability, g_app_model64_active_owner);
+        g_native_app.console_capability = CAPABILITY64_INVALID_HANDLE;
+    }
     g_app_model64_active = 0u;
     g_app_model64_active_owner = 0u;
 }
 
-u32 app_model64_effective_owner(u32 requested_owner)
+static u32 app_model64_owns_handle(u64 requested, u32 handle)
 {
-    if ((g_app_model64_active != 0u)
-        && (requested_owner == g_app_model64_active_owner))
+    return (handle != CAPABILITY64_INVALID_HANDLE) && (requested == (u64)handle);
+}
+
+static u32 app_model64_stack_buffer_allowed(u64 address, u32 count)
+{
+    const u64 top = LAUNCH64_USER_STACK_TOP;
+    const u64 base = top - LAUNCH64_USER_STACK_BYTES;
+
+    /* The native flat binary's writable stack is the supported console
+     * transfer buffer. Never allow kernel pointers or other user mappings. */
+    return (address >= base) && (address <= top) && ((u64)count <= top - address);
+}
+
+u32 app_model64_syscall_allowed(u64 number, u64 arg0, u64 arg1, u64 arg2, u64 *denial)
+{
+    u32 owner;
+    u32 allowed = 0u;
+
+    if (g_app_model64_active == 0u)
     {
-        return g_app_model64_active_owner;
+        return 1u;
     }
 
-    return requested_owner;
+    owner = g_app_model64_active_owner;
+    *denial = ~(u64)0;
+    switch (number)
+    {
+        case X64_SYSCALL_CAP_GRANT_SERVICE:
+            *denial = CAPABILITY64_INVALID_HANDLE;
+            allowed = (arg0 == (u64)(u32)arg0) && (arg1 == (u64)(u32)arg1)
+                && (arg2 == (u64)owner);
+            break;
+        case X64_SYSCALL_CONSOLE_WRITE:
+            *denial = CONSOLE64_INVALID_RESULT;
+            allowed = ((arg2 >> 32) == owner)
+                && app_model64_owns_handle(arg0, g_native_app.console_capability)
+                && app_model64_stack_buffer_allowed(arg1, (u32)arg2);
+            break;
+        case X64_SYSCALL_NET_SOCKET_OPEN_TCP:
+            *denial = NETWORK_SOCKET64_INVALID_HANDLE;
+            allowed = ((arg2 >> 32) == owner) && (((u32)arg2 & 0xFFFF0000u) == 0u)
+                && (arg1 == (u64)(u32)arg1)
+                && app_model64_owns_handle(arg0, g_native_app.network_capability)
+                && (g_native_app.socket_handle == NETWORK_SOCKET64_INVALID_HANDLE);
+            break;
+        case X64_SYSCALL_NET_SOCKET_RECV_STATUS:
+        case X64_SYSCALL_NET_SOCKET_CLOSE:
+            *denial = 0u;
+            allowed = (arg2 == (u64)owner)
+                && app_model64_owns_handle(arg0, g_native_app.socket_handle);
+            break;
+        case X64_SYSCALL_NET_SOCKET_SEND:
+            *denial = 0u;
+            allowed = ((arg2 >> 32) == owner)
+                && app_model64_owns_handle(arg0, g_native_app.socket_handle);
+            break;
+        default:
+            break;
+    }
+
+    if (allowed == 0u)
+    {
+        g_native_app.flags |= APP64_NETHELLO_FLAG_AMBIENT_GATED;
+    }
+    return allowed;
 }
 
 u32 app_model64_capability_request_allowed(
@@ -997,7 +1088,8 @@ u32 app_model64_capability_request_allowed(
 
     if (endpoint_class == SERVICE_ENDPOINT_CLASS_CONSOLE)
     {
-        if ((g_native_app.capability_mask & APP64_NATIVE_CAPABILITY_CONSOLE) != 0u)
+        if (((g_native_app.capability_mask & APP64_NATIVE_CAPABILITY_CONSOLE) != 0u)
+            && (g_native_app.console_capability == CAPABILITY64_INVALID_HANDLE))
         {
             return 1u;
         }
@@ -1005,17 +1097,15 @@ u32 app_model64_capability_request_allowed(
     else if (endpoint_class == SERVICE_ENDPOINT_CLASS_NETWORK)
     {
         g_native_app.flags |= APP64_NETHELLO_FLAG_NETWORK_CAP_REQUESTED;
-        if ((g_native_app.capability_mask & APP64_NATIVE_CAPABILITY_NETWORK) != 0u)
+        if (((g_native_app.capability_mask & APP64_NATIVE_CAPABILITY_NETWORK) != 0u)
+            && (g_native_app.network_capability == CAPABILITY64_INVALID_HANDLE))
         {
             return 1u;
         }
     }
     else if (endpoint_class == SERVICE_ENDPOINT_CLASS_RAMFS)
     {
-        if ((g_native_app.capability_mask & APP64_NATIVE_CAPABILITY_FILESYSTEM) != 0u)
-        {
-            return 1u;
-        }
+        /* No resource-scoped filesystem/storage syscall route exists here. */
         g_native_app.flags |= APP64_NETHELLO_FLAG_FS_DENIED
             | APP64_NETHELLO_FLAG_AMBIENT_GATED;
         return 0u;
@@ -1023,10 +1113,7 @@ u32 app_model64_capability_request_allowed(
     else if ((endpoint_class == SERVICE_ENDPOINT_CLASS_BLOCK)
         || (endpoint_class == SERVICE_ENDPOINT_CLASS_HARDWARE))
     {
-        if ((g_native_app.capability_mask & APP64_NATIVE_CAPABILITY_STORAGE) != 0u)
-        {
-            return 1u;
-        }
+        /* No resource-scoped filesystem/storage syscall route exists here. */
         g_native_app.flags |= APP64_NETHELLO_FLAG_STORAGE_DENIED
             | APP64_NETHELLO_FLAG_AMBIENT_GATED;
         return 0u;
@@ -1036,13 +1123,20 @@ u32 app_model64_capability_request_allowed(
     return 0u;
 }
 
-void app_model64_record_network_capability(u32 handle)
+void app_model64_record_capability(u32 endpoint_class, u32 handle)
 {
     if ((g_app_model64_active != 0u)
         && (handle != CAPABILITY64_INVALID_HANDLE))
     {
-        g_native_app.network_capability = handle;
-        g_native_app.flags |= APP64_NETHELLO_FLAG_NETWORK_CAP_GRANTED;
+        if (endpoint_class == SERVICE_ENDPOINT_CLASS_CONSOLE)
+        {
+            g_native_app.console_capability = handle;
+        }
+        else if (endpoint_class == SERVICE_ENDPOINT_CLASS_NETWORK)
+        {
+            g_native_app.network_capability = handle;
+            g_native_app.flags |= APP64_NETHELLO_FLAG_NETWORK_CAP_GRANTED;
+        }
     }
 }
 
@@ -1050,7 +1144,7 @@ void app_model64_record_socket_open(u32 socket_handle)
 {
     if ((g_app_model64_active != 0u)
         && (socket_handle != 0u)
-        && (socket_handle != CAPABILITY64_INVALID_HANDLE))
+        && (socket_handle != NETWORK_SOCKET64_INVALID_HANDLE))
     {
         g_native_app.socket_handle = socket_handle;
         g_native_app.flags |= APP64_NETHELLO_FLAG_SOCKET_OPEN;
@@ -1078,6 +1172,7 @@ void app_model64_record_close(u32 closed)
 {
     if ((g_app_model64_active != 0u) && (closed != 0u))
     {
+        g_native_app.socket_handle = NETWORK_SOCKET64_INVALID_HANDLE;
         g_native_app.flags |= APP64_NETHELLO_FLAG_SOCKET_CLOSED;
     }
 }

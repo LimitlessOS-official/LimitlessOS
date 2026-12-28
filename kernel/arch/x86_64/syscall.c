@@ -73,6 +73,7 @@ volatile u64 syscall64_native_user_r12 = 0ull;
 volatile u64 syscall64_native_user_r13 = 0ull;
 volatile u64 syscall64_native_user_r14 = 0ull;
 volatile u64 syscall64_native_user_r15 = 0ull;
+extern u8 syscall64_native_kernel_return_site;
 volatile u64 syscall64_native_user_rip = 0ull;
 volatile u64 syscall64_native_user_rflags = 0ull;
 volatile u32 syscall64_native_return_to_user = 0u;
@@ -7707,6 +7708,11 @@ u64 syscall64_dispatch(u64 number, u64 arg0, u64 arg1, u64 arg2)
     u64 noarg_result = 0ull;
 
 #if defined(LIMITLESS_X64_UEFI_KERNEL) && LIMITLESS_X64_UEFI_KERNEL
+    /* Check the native app's authority before any diagnostic or service dispatch. */
+    if (app_model64_syscall_allowed(number, arg0, arg1, arg2, &noarg_result) == 0u)
+    {
+        return noarg_result;
+    }
     if (number == X64_SYSCALL_VMA_DIAG_QUERY)
     {
         return vma64_diag_query((u32)arg0, (u32)arg1);
@@ -7770,7 +7776,6 @@ u64 syscall64_dispatch(u64 number, u64 arg0, u64 arg1, u64 arg2)
             u32 owner_id = (u32)arg2;
             u32 capability;
 #if defined(LIMITLESS_X64_UEFI_KERNEL) && LIMITLESS_X64_UEFI_KERNEL
-            owner_id = app_model64_effective_owner(owner_id);
             if (app_model64_capability_request_allowed(
                     (u32)arg0,
                     (u32)arg1,
@@ -7781,10 +7786,7 @@ u64 syscall64_dispatch(u64 number, u64 arg0, u64 arg1, u64 arg2)
 #endif
             capability = capability64_grant_service((u32)arg0, (u32)arg1, owner_id);
 #if defined(LIMITLESS_X64_UEFI_KERNEL) && LIMITLESS_X64_UEFI_KERNEL
-            if ((u32)arg0 == SERVICE_ENDPOINT_CLASS_NETWORK)
-            {
-                app_model64_record_network_capability(capability);
-            }
+            app_model64_record_capability((u32)arg0, capability);
 #endif
             return (u64)capability;
         }
@@ -7899,7 +7901,7 @@ u64 syscall64_dispatch(u64 number, u64 arg0, u64 arg1, u64 arg2)
                 (u32)arg0,
                 (u32)arg1,
                 syscall64_pack_low16(arg2),
-                app_model64_effective_owner(syscall64_pack_high32(arg2)));
+                syscall64_pack_high32(arg2));
             app_model64_record_socket_open(socket);
             return (u64)socket;
         }
@@ -7908,7 +7910,7 @@ u64 syscall64_dispatch(u64 number, u64 arg0, u64 arg1, u64 arg2)
         {
             u32 byte_count = network_socket64_recv_status(
                 (u32)arg0,
-                app_model64_effective_owner((u32)arg2));
+                (u32)arg2);
             app_model64_record_recv_status(byte_count);
             return (u64)byte_count;
         }
@@ -7918,7 +7920,7 @@ u64 syscall64_dispatch(u64 number, u64 arg0, u64 arg1, u64 arg2)
             u32 byte_count = network_socket64_send(
                 (u32)arg0,
                 syscall64_pack_low32(arg2),
-                app_model64_effective_owner(syscall64_pack_high32(arg2)));
+                syscall64_pack_high32(arg2));
             app_model64_record_send(byte_count);
             return (u64)byte_count;
         }
@@ -7927,7 +7929,7 @@ u64 syscall64_dispatch(u64 number, u64 arg0, u64 arg1, u64 arg2)
         {
             u32 closed = network_socket64_close(
                 (u32)arg0,
-                app_model64_effective_owner((u32)arg2));
+                (u32)arg2);
             app_model64_record_close(closed);
             return (u64)closed;
         }
@@ -8595,6 +8597,15 @@ u64 syscall64_native_dispatch(u64 number, u64 arg0, u64 arg1, u64 arg2)
     ++g_native_syscall_count;
     g_native_last_syscall_code = number;
     syscall64_native_return_to_user = 0u;
+    if (syscall64_native_user_rip == (u64)&syscall64_native_kernel_return_site)
+    {
+#if defined(LIMITLESS_X64_UEFI_KERNEL) && LIMITLESS_X64_UEFI_KERNEL
+        ++g_native_persona_fallback_count;
+        g_native_persona_last_pid = scheduler64_runqueue_current_pid();
+        g_native_persona_last_type = persona64_type(g_native_persona_last_pid);
+#endif
+        return syscall64_dispatch(number, arg0, arg1, arg2);
+    }
 #if defined(LIMITLESS_X64_UEFI_KERNEL) && LIMITLESS_X64_UEFI_KERNEL
     pid = scheduler64_runqueue_current_pid();
     persona_type = persona64_type(pid);
@@ -8652,7 +8663,9 @@ u64 syscall64_native_dispatch(u64 number, u64 arg0, u64 arg1, u64 arg2)
     g_native_persona_last_pid = pid;
     g_native_persona_last_type = persona_type;
 #endif
-    return syscall64_dispatch(number, arg0, arg1, arg2);
+    /* Native ring-3 programs use the interrupt ABI. Unknown or unsupported
+     * personas must not inherit the supervisor's diagnostic syscall surface. */
+    return ~(u64)0;
 }
 
 #if defined(LIMITLESS_X64_UEFI_KERNEL) && LIMITLESS_X64_UEFI_KERNEL

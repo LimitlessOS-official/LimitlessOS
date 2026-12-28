@@ -59,12 +59,12 @@ u32 app_model64_stage_nethello(
     u32 owner_id);
 u32 app_model64_begin_nethello_user(void);
 void app_model64_end_nethello_user(void);
-u32 app_model64_effective_owner(u32 requested_owner);
+u32 app_model64_syscall_allowed(u64 number, u64 arg0, u64 arg1, u64 arg2, u64 *denial);
 u32 app_model64_capability_request_allowed(
     u32 endpoint_class,
     u32 requested_rights,
     u32 owner_id);
-void app_model64_record_network_capability(u32 handle);
+void app_model64_record_capability(u32 endpoint_class, u32 handle);
 void app_model64_record_socket_open(u32 socket_handle);
 void app_model64_record_recv_status(u32 byte_count);
 void app_model64_record_send(u32 byte_count);
