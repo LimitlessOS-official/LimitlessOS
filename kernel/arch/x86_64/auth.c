@@ -278,11 +278,33 @@ static u32 auth64_append_bytes(u8 *record, u32 capacity, u32 cursor, const u8 *t
     return cursor + byte_count;
 }
 
+static u32 auth64_username_valid(const u8 *username, u32 count)
+{
+    u32 index;
+
+    if ((username == (const u8 *)0) || (count == 0u) || (count >= AUTH64_USERNAME_BYTES))
+    {
+        return 0u;
+    }
+    for (index = 0u; index < count; ++index)
+    {
+        if ((username[index] < 0x20u) || (username[index] == 0x7Fu))
+        {
+            return 0u;
+        }
+    }
+    return 1u;
+}
+
 static u32 auth64_make_record(const u8 *username, u32 username_bytes, const u8 *password, u32 password_bytes)
 {
     u32 cursor = 0u;
     char setting[AUTH64_BCRYPT_SETTING_BYTES + 1u];
 
+    if (auth64_username_valid(username, username_bytes) == 0u)
+    {
+        return 0u;
+    }
     auth64_zero(g_auth64_record, sizeof(g_auth64_record));
     auth64_make_bcrypt_setting(setting);
     auth64_hash_password(password, password_bytes, setting, g_auth64_password_hash);
@@ -576,9 +598,14 @@ static u32 auth64_password_matches(const u8 *password, u32 password_bytes)
 /* Upgrade the shared legacy salt or a work factor below the current cost. */
 static u32 auth64_record_needs_upgrade(void)
 {
-    return (((g_auth64_password_hash[4] < (u8)g_auth64_bcrypt_prefix[4])
-            || ((g_auth64_password_hash[4] == (u8)g_auth64_bcrypt_prefix[4])
-                && (g_auth64_password_hash[5] < (u8)g_auth64_bcrypt_prefix[5])))
+    u32 cost = ((u32)g_auth64_password_hash[4] - '0') * 10u + ((u32)g_auth64_password_hash[5] - '0');
+    u32 target_cost = ((u32)g_auth64_bcrypt_prefix[4] - '0') * 10u + ((u32)g_auth64_bcrypt_prefix[5] - '0');
+
+    if (cost > target_cost)
+    {
+        return 0u;
+    }
+    return ((cost < target_cost)
         || (auth64_bytes_equal(
                 &g_auth64_password_hash[AUTH64_BCRYPT_SALT_OFFSET],
                 sizeof(g_auth64_legacy_bcrypt_salt) - 1u,
@@ -739,6 +766,13 @@ u32 auth64_run_login_gate(void)
             sizeof(g_auth64_username),
             AUTH64_FIRST_RUN_DEFAULT_TICKS,
             &outcome, DISPLAY64_LOGIN_FIELD_USERNAME);
+        while ((outcome == AUTH64_READ_LINE)
+            && (auth64_username_valid(g_auth64_username, username_bytes) == 0u))
+        {
+            display64_login_screen_draw("First-run setup", "Username contains invalid characters; try again", 0u, 0u);
+            username_bytes = auth64_read_login_line(input_capability, g_auth64_username,
+                sizeof(g_auth64_username), AUTH64_WAIT_FOREVER, &outcome, DISPLAY64_LOGIN_FIELD_USERNAME);
+        }
         if (outcome == AUTH64_READ_DENIED)
         {
             return auth64_finish_input(input_capability, 0u);

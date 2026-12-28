@@ -41,6 +41,8 @@ int main(void)
     CHECK(parse("USER \n", value, sizeof(value), &bytes) == 0u);
     CHECK(parse("USER alice\r\n", value, sizeof(value), &bytes) == 0u);
     CHECK(parse("USER alice\nUSER ", value, sizeof(value), &bytes) == 0u);
+    CHECK(auth64_username_valid((const u8 *)"alice", 5u) == 1u);
+    CHECK(auth64_username_valid((const u8 *)"alice\033", 6u) == 0u);
 
     /* Validate real record structure and the bounded cost, without running bcrypt. */
     static const char valid[] =
@@ -54,6 +56,14 @@ int main(void)
     disk_record = valid;
     CHECK(auth64_load_user_record() == AUTH64_RECORD_LOADED);
     CHECK(auth64_bytes_equal(g_auth64_username, 5u, (const u8 *)"alice", 5u));
+    CHECK(auth64_record_needs_upgrade() == 0u);
+    g_auth64_password_hash[4] = '0'; g_auth64_password_hash[5] = '4';
+    CHECK(auth64_record_needs_upgrade() == 1u);
+    g_auth64_password_hash[4] = '1'; g_auth64_password_hash[5] = '2';
+    auth64_copy(g_auth64_password_hash + AUTH64_BCRYPT_SALT_OFFSET,
+        g_auth64_legacy_bcrypt_salt, sizeof(g_auth64_legacy_bcrypt_salt) - 1u);
+    CHECK(auth64_record_needs_upgrade() == 0u);
+    CHECK(auth64_load_user_record() == AUTH64_RECORD_LOADED);
     disk_record = bad_cost;
     CHECK(auth64_load_user_record() == AUTH64_RECORD_INVALID);
     CHECK(g_auth64_password_hash[4] == '1' && g_auth64_password_hash[5] == '0');
