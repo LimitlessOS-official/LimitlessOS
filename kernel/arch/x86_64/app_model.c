@@ -1,18 +1,21 @@
 #include "app_model_x64.h"
 
 #include "capability_x64.h"
+#include "console_x64.h"
 #include "launch_x64.h"
+#include "network_socket_x64.h"
 #include "persona_audit_x64.h"
 #include "persona_x64.h"
 #include "principal_x64.h"
 #include "process_x64.h"
 #include "services.h"
+#include "syscall_x64.h"
 
 #define APP64_DESCRIPTOR_AUTH_NETWORK 0x00000020u
 #define APP64_DESCRIPTOR_AUTH_CONSOLE 0x00000040u
-#define APP64_NETHELLO_EXECUTABLE_ID 20u
 #define APP64_NATIVE_MAPPED_BYTES 4096u
 #define APP64_NATIVE_NAME_BYTES 16u
+#define APP64_NATIVE_DESCRIPTOR_BYTES 256u
 
 struct app_model64_native_record
 {
@@ -30,6 +33,7 @@ struct app_model64_native_record
     u32 entry_selectors;
     u32 entry_rflags;
     u32 map_token;
+    u32 console_capability;
     u32 network_capability;
     u32 socket_handle;
     u32 recv_bytes;
@@ -134,8 +138,9 @@ static void app_model64_reset_native(void)
     g_native_app.entry_selectors = 0u;
     g_native_app.entry_rflags = 0u;
     g_native_app.map_token = 0u;
+    g_native_app.console_capability = CAPABILITY64_INVALID_HANDLE;
     g_native_app.network_capability = CAPABILITY64_INVALID_HANDLE;
-    g_native_app.socket_handle = 0u;
+    g_native_app.socket_handle = NETWORK_SOCKET64_INVALID_HANDLE;
     g_native_app.recv_bytes = 0u;
     g_native_app.exit_result = 0u;
     g_native_app.exit_aux = 0u;
@@ -199,62 +204,6 @@ static u32 app_model64_audit_format_rejection(u32 owner_id, u32 format_id)
         0xD4000000ull | (u64)format_id);
 }
 
-static u32 app_model64_line_decimal(
-    const u8 *descriptor,
-    u32 descriptor_bytes,
-    u32 *offset,
-    u32 *value_out)
-{
-    u32 value = 0u;
-    u32 cursor;
-    u32 digit_count = 0u;
-
-    if ((descriptor == (const u8 *)0)
-        || (offset == (u32 *)0)
-        || (value_out == (u32 *)0)
-        || (*offset >= descriptor_bytes))
-    {
-        return 0u;
-    }
-
-    cursor = *offset;
-    while (cursor < descriptor_bytes)
-    {
-        u8 ch = descriptor[cursor];
-
-        if ((ch >= (u8)'0') && (ch <= (u8)'9'))
-        {
-            value = (value * 10u) + (u32)(ch - (u8)'0');
-            ++digit_count;
-            ++cursor;
-            continue;
-        }
-
-        if (ch == (u8)'\r')
-        {
-            ++cursor;
-            continue;
-        }
-
-        if (ch == (u8)'\n')
-        {
-            ++cursor;
-            break;
-        }
-
-        return 0u;
-    }
-
-    if (digit_count == 0u)
-    {
-        return 0u;
-    }
-
-    *offset = cursor;
-    *value_out = value;
-    return 1u;
-}
-
 static u32 app_model64_line_span(
     const u8 *descriptor,
     u32 descriptor_bytes,
@@ -264,7 +213,7 @@ static u32 app_model64_line_span(
 {
     u32 cursor;
     u32 start;
-    u32 length;
+    u32 end;
 
     if ((descriptor == (const u8 *)0)
         || (offset == (u32 *)0)
@@ -281,21 +230,35 @@ static u32 app_model64_line_span(
         && (descriptor[cursor] != (u8)'\n')
         && (descriptor[cursor] != (u8)'\r'))
     {
+        /* Descriptor metadata is printable ASCII, not a binary container. */
+        if ((descriptor[cursor] < 0x20u) || (descriptor[cursor] > 0x7Eu))
+        {
+            return 0u;
+        }
         ++cursor;
     }
 
-    length = cursor - start;
-    while ((cursor < descriptor_bytes)
-        && ((descriptor[cursor] == (u8)'\n')
-            || (descriptor[cursor] == (u8)'\r')))
+    if (cursor == start)
+    {
+        return 0u;
+    }
+    end = cursor;
+    if ((cursor < descriptor_bytes) && (descriptor[cursor] == (u8)'\r'))
+    {
+        ++cursor;
+        if ((cursor == descriptor_bytes) || (descriptor[cursor] != (u8)'\n'))
+        {
+            return 0u;
+        }
+    }
+    if ((cursor < descriptor_bytes) && (descriptor[cursor] == (u8)'\n'))
     {
         ++cursor;
     }
-
     *offset = cursor;
     *start_out = start;
-    *length_out = length;
-    return (length != 0u) ? 1u : 0u;
+    *length_out = end - start;
+    return 1u;
 }
 
 static u32 app_model64_span_equals(
@@ -377,6 +340,7 @@ static u32 app_model64_parse_u32_span(
     const u8 *descriptor,
     u32 start,
     u32 length,
+    u32 allow_hex,
     u32 *value_out)
 {
     u32 value = 0u;
@@ -390,7 +354,7 @@ static u32 app_model64_parse_u32_span(
         return 0u;
     }
 
-    if ((length > 2u)
+    if ((allow_hex != 0u) && (length > 2u)
         && (descriptor[start] == (u8)'0')
         && ((descriptor[start + 1u] == (u8)'x')
             || (descriptor[start + 1u] == (u8)'X')))
@@ -424,7 +388,7 @@ static u32 app_model64_parse_u32_span(
             return 0u;
         }
 
-        if (digit >= base)
+        if ((digit >= base) || (value > (0xFFFFFFFFu - digit) / base))
         {
             return 0u;
         }
@@ -436,61 +400,99 @@ static u32 app_model64_parse_u32_span(
     return 1u;
 }
 
-static u32 app_model64_token_list_has(
+static u32 app_model64_line_decimal(
+    const u8 *descriptor,
+    u32 descriptor_bytes,
+    u32 *offset,
+    u32 *value_out)
+{
+    u32 start;
+    u32 length;
+
+    return app_model64_line_span(descriptor, descriptor_bytes, offset, &start, &length)
+        && app_model64_parse_u32_span(descriptor, start, length, 0u, value_out);
+}
+
+static u32 app_model64_capability_token(const u8 *descriptor, u32 start, u32 length)
+{
+    static const struct
+    {
+        const char *name;
+        u32 length;
+        u32 mask;
+    } tokens[] = {
+        {"console", 7u, APP64_NATIVE_CAPABILITY_CONSOLE},
+        {"network", 7u, APP64_NATIVE_CAPABILITY_NETWORK},
+        {"filesystem", 10u, APP64_NATIVE_CAPABILITY_FILESYSTEM},
+        {"ramfs", 5u, APP64_NATIVE_CAPABILITY_FILESYSTEM},
+        {"storage", 7u, APP64_NATIVE_CAPABILITY_STORAGE},
+        {"block", 5u, APP64_NATIVE_CAPABILITY_STORAGE}
+    };
+    u32 index;
+
+    for (index = 0u; index < (u32)(sizeof(tokens) / sizeof(tokens[0])); ++index)
+    {
+        if (app_model64_span_equals(descriptor, start, length,
+                (const u8 *)tokens[index].name, tokens[index].length) != 0u)
+        {
+            return tokens[index].mask;
+        }
+    }
+    return 0u;
+}
+
+static u32 app_model64_parse_capability_list(
     const u8 *descriptor,
     u32 start,
     u32 length,
-    const char *token)
+    u32 *mask_out)
 {
+    u32 mask = 0u;
     u32 cursor = 0u;
-    u32 token_length = 0u;
-
-    if ((descriptor == (const u8 *)0) || (token == 0))
-    {
-        return 0u;
-    }
-
-    while (token[token_length] != '\0')
-    {
-        ++token_length;
-    }
 
     while (cursor < length)
     {
         u32 token_start;
-        u32 token_bytes;
+        u32 token_end;
+        u32 token_mask;
 
-        while ((cursor < length)
-            && ((descriptor[start + cursor] == (u8)',')
-                || (descriptor[start + cursor] == (u8)' ')
-                || (descriptor[start + cursor] == (u8)'\t')))
+        while ((cursor < length) && (descriptor[start + cursor] == (u8)' '))
         {
             ++cursor;
         }
-
         token_start = cursor;
-        while ((cursor < length)
-            && (descriptor[start + cursor] != (u8)',')
-            && (descriptor[start + cursor] != (u8)' ')
-            && (descriptor[start + cursor] != (u8)'\t'))
+        while ((cursor < length) && (descriptor[start + cursor] != (u8)','))
         {
             ++cursor;
         }
-
-        token_bytes = cursor - token_start;
-        if ((token_bytes == token_length)
-            && (app_model64_span_equals(
-                    descriptor,
-                    start + token_start,
-                    token_bytes,
-                    (const u8 *)token,
-                    token_length) != 0u))
+        token_end = cursor;
+        while ((token_end > token_start) && (descriptor[start + token_end - 1u] == (u8)' '))
         {
-            return 1u;
+            --token_end;
+        }
+        token_mask = app_model64_capability_token(
+            descriptor, start + token_start, token_end - token_start);
+        if ((token_mask == 0u) || ((mask & token_mask) != 0u))
+        {
+            return 0u;
+        }
+        mask |= token_mask;
+
+        if (cursor < length)
+        {
+            ++cursor;
+            if (cursor == length)
+            {
+                return 0u;
+            }
         }
     }
-
-    return 0u;
+    if (mask == 0u)
+    {
+        return 0u;
+    }
+    *mask_out = mask;
+    return 1u;
 }
 
 static u32 app_model64_binary_name_matches(
@@ -538,10 +540,8 @@ static u32 app_model64_parse_native_descriptor(
     u32 descriptor_bytes)
 {
     u32 offset = 0u;
-    u32 usage_start = 0u;
-    u32 usage_length = 0u;
-    u32 category_start = 0u;
-    u32 category_length = 0u;
+    u32 display_text_start = 0u;
+    u32 display_text_length = 0u;
     u32 saw_name = 0u;
     u32 saw_binary = 0u;
     u32 saw_payload = 0u;
@@ -554,6 +554,7 @@ static u32 app_model64_parse_native_descriptor(
         || (app_name_bytes > APP64_NATIVE_NAME_BYTES)
         || (descriptor == (const u8 *)0)
         || (descriptor_bytes == 0u)
+        || (descriptor_bytes > APP64_NATIVE_DESCRIPTOR_BYTES)
         || (app_model64_line_decimal(
                 descriptor,
                 descriptor_bytes,
@@ -578,14 +579,14 @@ static u32 app_model64_parse_native_descriptor(
                 descriptor,
                 descriptor_bytes,
                 &offset,
-                &usage_start,
-                &usage_length) == 0u)
+                &display_text_start,
+                &display_text_length) == 0u)
         || (app_model64_line_span(
                 descriptor,
                 descriptor_bytes,
                 &offset,
-                &category_start,
-                &category_length) == 0u))
+                &display_text_start,
+                &display_text_length) == 0u))
     {
         return 0u;
     }
@@ -593,9 +594,7 @@ static u32 app_model64_parse_native_descriptor(
     if ((g_native_app.executable_id == 0u)
         || (g_native_app.authority_mask == 0u)
         || (g_native_app.argument_policy == 0u)
-        || (g_native_app.launch_binding == 0u)
-        || (usage_length == 0u)
-        || (category_length == 0u))
+        || (g_native_app.launch_binding == 0u))
     {
         return 0u;
     }
@@ -614,7 +613,7 @@ static u32 app_model64_parse_native_descriptor(
                 &line_start,
                 &line_length) == 0u)
         {
-            break;
+            return 0u;
         }
 
         if (app_model64_line_value(
@@ -625,12 +624,12 @@ static u32 app_model64_parse_native_descriptor(
                 &value_start,
                 &value_length) != 0u)
         {
-            if (app_model64_span_equals(
+            if ((saw_name != 0u) || (app_model64_span_equals(
                     descriptor,
                     value_start,
                     value_length,
                     app_name,
-                    app_name_bytes) == 0u)
+                    app_name_bytes) == 0u))
             {
                 return 0u;
             }
@@ -646,12 +645,12 @@ static u32 app_model64_parse_native_descriptor(
                 &value_start,
                 &value_length) != 0u)
         {
-            if (app_model64_binary_name_matches(
+            if ((saw_binary != 0u) || (app_model64_binary_name_matches(
                     app_name,
                     app_name_bytes,
                     descriptor,
                     value_start,
-                    value_length) == 0u)
+                    value_length) == 0u))
             {
                 return 0u;
             }
@@ -668,11 +667,12 @@ static u32 app_model64_parse_native_descriptor(
                 &value_start,
                 &value_length) != 0u)
         {
-            if (app_model64_parse_u32_span(
+            if ((saw_payload != 0u) || (app_model64_parse_u32_span(
                     descriptor,
                     value_start,
                     value_length,
-                    &g_native_app.payload_slot) == 0u)
+                    1u,
+                    &g_native_app.payload_slot) == 0u))
             {
                 return 0u;
             }
@@ -688,11 +688,12 @@ static u32 app_model64_parse_native_descriptor(
                 &value_start,
                 &value_length) != 0u)
         {
-            if (app_model64_parse_u32_span(
+            if ((saw_entry != 0u) || (app_model64_parse_u32_span(
                     descriptor,
                     value_start,
                     value_length,
-                    &g_native_app.entry_result) == 0u)
+                    1u,
+                    &g_native_app.entry_result) == 0u))
             {
                 return 0u;
             }
@@ -708,11 +709,12 @@ static u32 app_model64_parse_native_descriptor(
                 &value_start,
                 &value_length) != 0u)
         {
-            if (app_model64_parse_u32_span(
+            if ((saw_success != 0u) || (app_model64_parse_u32_span(
                     descriptor,
                     value_start,
                     value_length,
-                    &g_native_app.success_result) == 0u)
+                    1u,
+                    &g_native_app.success_result) == 0u))
             {
                 return 0u;
             }
@@ -728,50 +730,19 @@ static u32 app_model64_parse_native_descriptor(
                 &value_start,
                 &value_length) != 0u)
         {
-            if (app_model64_token_list_has(
-                    descriptor,
-                    value_start,
-                    value_length,
-                    "console") != 0u)
+            if ((saw_capabilities != 0u)
+                || (app_model64_parse_capability_list(
+                        descriptor, value_start, value_length,
+                        &g_native_app.capability_mask) == 0u))
             {
-                g_native_app.capability_mask |= APP64_NATIVE_CAPABILITY_CONSOLE;
-            }
-            if (app_model64_token_list_has(
-                    descriptor,
-                    value_start,
-                    value_length,
-                    "network") != 0u)
-            {
-                g_native_app.capability_mask |= APP64_NATIVE_CAPABILITY_NETWORK;
-            }
-            if ((app_model64_token_list_has(
-                    descriptor,
-                    value_start,
-                    value_length,
-                    "filesystem") != 0u)
-                || (app_model64_token_list_has(
-                    descriptor,
-                    value_start,
-                    value_length,
-                    "ramfs") != 0u))
-            {
-                g_native_app.capability_mask |= APP64_NATIVE_CAPABILITY_FILESYSTEM;
-            }
-            if ((app_model64_token_list_has(
-                    descriptor,
-                    value_start,
-                    value_length,
-                    "storage") != 0u)
-                || (app_model64_token_list_has(
-                    descriptor,
-                    value_start,
-                    value_length,
-                    "block") != 0u))
-            {
-                g_native_app.capability_mask |= APP64_NATIVE_CAPABILITY_STORAGE;
+                return 0u;
             }
             saw_capabilities = 1u;
+            continue;
         }
+
+        /* Unknown keys, empty values and malformed lines are not metadata. */
+        return 0u;
     }
 
     if ((saw_name == 0u)
@@ -807,8 +778,6 @@ static u32 app_model64_parse_native_descriptor(
         g_native_app.flags |= APP64_NETHELLO_FLAG_NETWORK_DECLARED;
     }
 
-    (void)usage_start;
-    (void)category_start;
     return 1u;
 }
 
@@ -838,6 +807,11 @@ u32 app_model64_stage_native_app(
     u32 index;
     u32 descriptor_format;
 
+    if (g_app_model64_active != 0u)
+    {
+        return 0u;
+    }
+
     app_model64_reset_native();
     g_native_app.flags = APP64_NETHELLO_FLAG_REQUESTED;
     g_native_app.owner_id = owner_id;
@@ -849,6 +823,7 @@ u32 app_model64_stage_native_app(
         || (app_name_bytes > APP64_NATIVE_NAME_BYTES)
         || (descriptor == (const u8 *)0)
         || (descriptor_bytes == 0u)
+        || (descriptor_bytes > APP64_NATIVE_DESCRIPTOR_BYTES)
         || (binary == 0)
         || (binary_bytes == 0u)
         || (binary_checksum == 0u))
@@ -947,7 +922,8 @@ u32 app_model64_stage_nethello(
 
 u32 app_model64_begin_nethello_user(void)
 {
-    if ((g_native_app.state != APP64_NETHELLO_STATE_READY)
+    if ((g_app_model64_active != 0u)
+        || (g_native_app.state != APP64_NETHELLO_STATE_READY)
         || ((g_native_app.flags & APP64_NETHELLO_FLAG_MAPPED) == 0u)
         || (g_native_app.owner_id != PRINCIPAL64_ID_CONSOLE_CLIENT))
     {
@@ -961,19 +937,99 @@ u32 app_model64_begin_nethello_user(void)
 
 void app_model64_end_nethello_user(void)
 {
+    if (g_app_model64_active == 0u)
+    {
+        return;
+    }
+
+    /* Release only resources minted for this launch, not the shell's handles.
+     * Keep the historical flags for the verification/reporting path. */
+    if (g_native_app.socket_handle != NETWORK_SOCKET64_INVALID_HANDLE)
+    {
+        (void)network_socket64_close(g_native_app.socket_handle, g_app_model64_active_owner);
+        g_native_app.socket_handle = NETWORK_SOCKET64_INVALID_HANDLE;
+    }
+    if (g_native_app.network_capability != CAPABILITY64_INVALID_HANDLE)
+    {
+        (void)capability64_revoke(g_native_app.network_capability, g_app_model64_active_owner);
+        g_native_app.network_capability = CAPABILITY64_INVALID_HANDLE;
+    }
+    if (g_native_app.console_capability != CAPABILITY64_INVALID_HANDLE)
+    {
+        (void)capability64_revoke(g_native_app.console_capability, g_app_model64_active_owner);
+        g_native_app.console_capability = CAPABILITY64_INVALID_HANDLE;
+    }
     g_app_model64_active = 0u;
     g_app_model64_active_owner = 0u;
 }
 
-u32 app_model64_effective_owner(u32 requested_owner)
+static u32 app_model64_owns_handle(u64 requested, u32 handle)
 {
-    if ((g_app_model64_active != 0u)
-        && (requested_owner == g_app_model64_active_owner))
+    return (handle != CAPABILITY64_INVALID_HANDLE) && (requested == (u64)handle);
+}
+
+static u32 app_model64_stack_buffer_allowed(u64 address, u32 count)
+{
+    const u64 top = LAUNCH64_USER_STACK_TOP;
+    const u64 base = top - LAUNCH64_USER_STACK_BYTES;
+
+    /* The native flat binary's writable stack is the supported console
+     * transfer buffer. Never allow kernel pointers or other user mappings. */
+    return (address >= base) && (address <= top) && ((u64)count <= top - address);
+}
+
+u32 app_model64_syscall_allowed(u64 number, u64 arg0, u64 arg1, u64 arg2, u64 *denial)
+{
+    u32 owner;
+    u32 allowed = 0u;
+
+    if (g_app_model64_active == 0u)
     {
-        return g_app_model64_active_owner;
+        return 1u;
     }
 
-    return requested_owner;
+    owner = g_app_model64_active_owner;
+    *denial = ~(u64)0;
+    switch (number)
+    {
+        case X64_SYSCALL_CAP_GRANT_SERVICE:
+            *denial = CAPABILITY64_INVALID_HANDLE;
+            allowed = (arg0 == (u64)(u32)arg0) && (arg1 == (u64)(u32)arg1)
+                && (arg2 == (u64)owner);
+            break;
+        case X64_SYSCALL_CONSOLE_WRITE:
+            *denial = CONSOLE64_INVALID_RESULT;
+            allowed = ((arg2 >> 32) == owner)
+                && app_model64_owns_handle(arg0, g_native_app.console_capability)
+                && app_model64_stack_buffer_allowed(arg1, (u32)arg2);
+            break;
+        case X64_SYSCALL_NET_SOCKET_OPEN_TCP:
+            *denial = NETWORK_SOCKET64_INVALID_HANDLE;
+            allowed = ((arg2 >> 32) == owner) && (((u32)arg2 & 0xFFFF0000u) == 0u)
+                && (arg1 == (u64)(u32)arg1)
+                && app_model64_owns_handle(arg0, g_native_app.network_capability)
+                && (g_native_app.socket_handle == NETWORK_SOCKET64_INVALID_HANDLE);
+            break;
+        case X64_SYSCALL_NET_SOCKET_RECV_STATUS:
+        case X64_SYSCALL_NET_SOCKET_CLOSE:
+            *denial = 0u;
+            allowed = (arg2 == (u64)owner)
+                && app_model64_owns_handle(arg0, g_native_app.socket_handle);
+            break;
+        case X64_SYSCALL_NET_SOCKET_SEND:
+            *denial = 0u;
+            allowed = ((arg2 >> 32) == owner)
+                && app_model64_owns_handle(arg0, g_native_app.socket_handle);
+            break;
+        default:
+            break;
+    }
+
+    if (allowed == 0u)
+    {
+        g_native_app.flags |= APP64_NETHELLO_FLAG_AMBIENT_GATED;
+    }
+    return allowed;
 }
 
 u32 app_model64_capability_request_allowed(
@@ -997,7 +1053,8 @@ u32 app_model64_capability_request_allowed(
 
     if (endpoint_class == SERVICE_ENDPOINT_CLASS_CONSOLE)
     {
-        if ((g_native_app.capability_mask & APP64_NATIVE_CAPABILITY_CONSOLE) != 0u)
+        if (((g_native_app.capability_mask & APP64_NATIVE_CAPABILITY_CONSOLE) != 0u)
+            && (g_native_app.console_capability == CAPABILITY64_INVALID_HANDLE))
         {
             return 1u;
         }
@@ -1005,17 +1062,15 @@ u32 app_model64_capability_request_allowed(
     else if (endpoint_class == SERVICE_ENDPOINT_CLASS_NETWORK)
     {
         g_native_app.flags |= APP64_NETHELLO_FLAG_NETWORK_CAP_REQUESTED;
-        if ((g_native_app.capability_mask & APP64_NATIVE_CAPABILITY_NETWORK) != 0u)
+        if (((g_native_app.capability_mask & APP64_NATIVE_CAPABILITY_NETWORK) != 0u)
+            && (g_native_app.network_capability == CAPABILITY64_INVALID_HANDLE))
         {
             return 1u;
         }
     }
     else if (endpoint_class == SERVICE_ENDPOINT_CLASS_RAMFS)
     {
-        if ((g_native_app.capability_mask & APP64_NATIVE_CAPABILITY_FILESYSTEM) != 0u)
-        {
-            return 1u;
-        }
+        /* No resource-scoped filesystem/storage syscall route exists here. */
         g_native_app.flags |= APP64_NETHELLO_FLAG_FS_DENIED
             | APP64_NETHELLO_FLAG_AMBIENT_GATED;
         return 0u;
@@ -1023,10 +1078,7 @@ u32 app_model64_capability_request_allowed(
     else if ((endpoint_class == SERVICE_ENDPOINT_CLASS_BLOCK)
         || (endpoint_class == SERVICE_ENDPOINT_CLASS_HARDWARE))
     {
-        if ((g_native_app.capability_mask & APP64_NATIVE_CAPABILITY_STORAGE) != 0u)
-        {
-            return 1u;
-        }
+        /* No resource-scoped filesystem/storage syscall route exists here. */
         g_native_app.flags |= APP64_NETHELLO_FLAG_STORAGE_DENIED
             | APP64_NETHELLO_FLAG_AMBIENT_GATED;
         return 0u;
@@ -1036,13 +1088,20 @@ u32 app_model64_capability_request_allowed(
     return 0u;
 }
 
-void app_model64_record_network_capability(u32 handle)
+void app_model64_record_capability(u32 endpoint_class, u32 handle)
 {
     if ((g_app_model64_active != 0u)
         && (handle != CAPABILITY64_INVALID_HANDLE))
     {
-        g_native_app.network_capability = handle;
-        g_native_app.flags |= APP64_NETHELLO_FLAG_NETWORK_CAP_GRANTED;
+        if (endpoint_class == SERVICE_ENDPOINT_CLASS_CONSOLE)
+        {
+            g_native_app.console_capability = handle;
+        }
+        else if (endpoint_class == SERVICE_ENDPOINT_CLASS_NETWORK)
+        {
+            g_native_app.network_capability = handle;
+            g_native_app.flags |= APP64_NETHELLO_FLAG_NETWORK_CAP_GRANTED;
+        }
     }
 }
 
@@ -1050,7 +1109,7 @@ void app_model64_record_socket_open(u32 socket_handle)
 {
     if ((g_app_model64_active != 0u)
         && (socket_handle != 0u)
-        && (socket_handle != CAPABILITY64_INVALID_HANDLE))
+        && (socket_handle != NETWORK_SOCKET64_INVALID_HANDLE))
     {
         g_native_app.socket_handle = socket_handle;
         g_native_app.flags |= APP64_NETHELLO_FLAG_SOCKET_OPEN;
@@ -1078,6 +1137,7 @@ void app_model64_record_close(u32 closed)
 {
     if ((g_app_model64_active != 0u) && (closed != 0u))
     {
+        g_native_app.socket_handle = NETWORK_SOCKET64_INVALID_HANDLE;
         g_native_app.flags |= APP64_NETHELLO_FLAG_SOCKET_CLOSED;
     }
 }

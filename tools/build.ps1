@@ -311,22 +311,32 @@ function New-NativeAppDescriptorBytes
     $usage = [string](Get-RequiredJsonProperty -Object $Manifest -Name "usage" -ManifestPath $ManifestPath)
     $category = [string](Get-RequiredJsonProperty -Object $Manifest -Name "category" -ManifestPath $ManifestPath)
     $capabilities = @(Get-RequiredJsonProperty -Object $Manifest -Name "capabilities" -ManifestPath $ManifestPath)
-    $capabilityNames = @($capabilities | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() } | Where-Object { $_.Length -gt 0 })
+    $capabilityNames = @($capabilities | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() })
     $allowedCapabilities = @("console", "network", "filesystem", "ramfs", "storage", "block")
 
-    if ($usage.Trim().Length -eq 0) {
-        throw "Native app manifest $ManifestPath has an empty usage field."
+    if (($usage.Trim().Length -eq 0) -or ($usage -match '[^\x20-\x7E]')) {
+        throw "Native app manifest $ManifestPath must have a printable, single-line ASCII usage field."
     }
-    if ($category.Trim().Length -eq 0) {
-        throw "Native app manifest $ManifestPath has an empty category field."
+    if (($category.Trim().Length -eq 0) -or ($category -match '[^\x20-\x7E]')) {
+        throw "Native app manifest $ManifestPath must have a printable, single-line ASCII category field."
     }
     if ($capabilityNames.Count -eq 0) {
         throw "Native app manifest $ManifestPath must declare at least one capability."
     }
+    $seenCapabilities = @{}
     foreach ($capabilityName in $capabilityNames) {
         if ($allowedCapabilities -notcontains $capabilityName) {
             throw "Native app manifest $ManifestPath declares unsupported capability '$capabilityName'."
         }
+        $canonicalName = switch ($capabilityName) {
+            "ramfs" { "filesystem" }
+            "block" { "storage" }
+            default { $capabilityName }
+        }
+        if ($seenCapabilities.ContainsKey($canonicalName)) {
+            throw "Native app manifest $ManifestPath declares duplicate capability '$capabilityName'."
+        }
+        $seenCapabilities[$canonicalName] = $true
     }
 
     $capabilityText = ($capabilityNames -join ",")
@@ -701,6 +711,9 @@ function Build-X64Scaffold
     if ($scaffoldSplitSources.Count -lt 10) {
         throw "x86_64 scaffold split sources are incomplete."
     }
+    # scaffold.c includes the fragments in their required order. Compiling
+    # them separately only emitted unused anchor functions into both images.
+    $commonSources = @($commonSources | Where-Object { $_.Name -notlike "scaffold_*.c" })
     $commonSources = @($commonSources | Where-Object { ($_.Name -ne "network_disabled.c") -and ($_.Name -ne "network_socket.c") -and ($_.Name -ne "app_model.c") })
     $commonSources = @($commonSources | Where-Object { $_.Name -ne "package_signing.c" })
     $commonSources = @($commonSources | Where-Object { $_.Name -ne "identity.c" })

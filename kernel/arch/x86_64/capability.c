@@ -30,6 +30,7 @@ struct capability64_record
     u32 parent_handle;
     u32 owner_id;
     u32 expiry_tick;
+    u32 finite_lease;
     u32 runtime_generation;
     u32 runtime_token;
 #if defined(LIMITLESS_X64_UEFI_KERNEL) && LIMITLESS_X64_UEFI_KERNEL
@@ -104,12 +105,14 @@ static u32 capability64_context_recipient(u32 owner_context)
 static void capability64_clear(struct capability64_record *record)
 {
     record->active = 0u;
+    record->handle = 0u;
     record->endpoint_class = 0u;
     record->endpoint_id = 0u;
     record->rights = 0u;
     record->parent_handle = 0u;
     record->owner_id = 0u;
     record->expiry_tick = 0u;
+    record->finite_lease = 0u;
     record->runtime_generation = 0u;
     record->runtime_token = 0u;
 #if defined(LIMITLESS_X64_UEFI_KERNEL) && LIMITLESS_X64_UEFI_KERNEL
@@ -120,12 +123,23 @@ static void capability64_clear(struct capability64_record *record)
 
 static int capability64_record_expired(const struct capability64_record *record)
 {
-    if (record->expiry_tick == CAPABILITY64_LEASE_PERMANENT)
+    /* A finite lease can end at any u32 tick, including the permanent
+     * sentinel and the wrap boundary. Measure elapsed time from issuance. */
+    return (record->finite_lease != 0u)
+        && ((pit_get_ticks() - (record->expiry_tick - CAPABILITY64_DELEGATE_LEASE_TICKS))
+            >= CAPABILITY64_DELEGATE_LEASE_TICKS);
+}
+
+static int capability64_expire_if_needed(struct capability64_record *record)
+{
+    if ((record->active != 0u) && capability64_record_expired(record))
     {
-        return 0;
+        capability64_clear(record);
+        ++g_expiration_count;
+        return 1;
     }
 
-    return pit_get_ticks() >= record->expiry_tick;
+    return 0;
 }
 
 static struct capability64_record *capability64_find_live(u32 handle)
@@ -136,10 +150,8 @@ static struct capability64_record *capability64_find_live(u32 handle)
     {
         if ((g_capabilities[index].active != 0u) && (g_capabilities[index].handle == handle))
         {
-            if (capability64_record_expired(&g_capabilities[index]))
+            if (capability64_expire_if_needed(&g_capabilities[index]))
             {
-                capability64_clear(&g_capabilities[index]);
-                ++g_expiration_count;
                 return NULL;
             }
 
@@ -156,7 +168,8 @@ static struct capability64_record *capability64_find_free(void)
 
     for (index = 0u; index < CAPABILITY64_TABLE_LIMIT; ++index)
     {
-        if (g_capabilities[index].active == 0u)
+        if ((g_capabilities[index].active == 0u)
+            || capability64_expire_if_needed(&g_capabilities[index]))
         {
             return &g_capabilities[index];
         }
@@ -287,20 +300,7 @@ void capability64_init(void)
 
     for (index = 0u; index < CAPABILITY64_TABLE_LIMIT; ++index)
     {
-        g_capabilities[index].active = 0u;
-        g_capabilities[index].handle = 0u;
-        g_capabilities[index].endpoint_class = 0u;
-        g_capabilities[index].endpoint_id = 0u;
-        g_capabilities[index].rights = 0u;
-        g_capabilities[index].parent_handle = 0u;
-        g_capabilities[index].owner_id = 0u;
-        g_capabilities[index].expiry_tick = 0u;
-        g_capabilities[index].runtime_generation = 0u;
-        g_capabilities[index].runtime_token = 0u;
-#if defined(LIMITLESS_X64_UEFI_KERNEL) && LIMITLESS_X64_UEFI_KERNEL
-        g_capabilities[index].persona_type = CAPABILITY64_PERSONA_UNTAGGED;
-        g_capabilities[index].persona_mask = 0u;
-#endif
+        capability64_clear(&g_capabilities[index]);
     }
 
     g_next_handle = CAPABILITY64_HANDLE_BASE;
@@ -378,6 +378,7 @@ static u32 capability64_grant_service_tagged(
     record->parent_handle = 0u;
     record->owner_id = owner_id;
     record->expiry_tick = CAPABILITY64_LEASE_PERMANENT;
+    record->finite_lease = 0u;
     capability64_bind_runtime(record, endpoint_class);
 #if defined(LIMITLESS_X64_UEFI_KERNEL) && LIMITLESS_X64_UEFI_KERNEL
     record->persona_type = persona_type;
@@ -437,7 +438,7 @@ static u32 capability64_delegate_with_expiry(
     u32 source_handle,
     u32 requested_rights,
     u32 owner_context,
-    u32 expiry_tick)
+    u32 finite_lease)
 {
     struct capability64_record *source = capability64_find_live(source_handle);
     struct capability64_record *record;
@@ -458,6 +459,11 @@ static u32 capability64_delegate_with_expiry(
     }
 
     if (!capability64_record_is_owned_by(source, caller_owner_id))
+    {
+        return CAPABILITY64_INVALID_HANDLE;
+    }
+
+    if (!capability64_record_runtime_is_current(source))
     {
         return CAPABILITY64_INVALID_HANDLE;
     }
@@ -509,7 +515,10 @@ static u32 capability64_delegate_with_expiry(
     record->rights = delegated_rights;
     record->parent_handle = source->handle;
     record->owner_id = recipient_owner_id;
-    record->expiry_tick = expiry_tick;
+    record->finite_lease = finite_lease;
+    record->expiry_tick = (finite_lease != 0u)
+        ? pit_get_ticks() + CAPABILITY64_DELEGATE_LEASE_TICKS
+        : CAPABILITY64_LEASE_PERMANENT;
     record->runtime_generation = source->runtime_generation;
     record->runtime_token = source->runtime_token;
 #if defined(LIMITLESS_X64_UEFI_KERNEL) && LIMITLESS_X64_UEFI_KERNEL
@@ -528,7 +537,7 @@ u32 capability64_delegate(u32 source_handle, u32 requested_rights, u32 owner_con
         source_handle,
         requested_rights,
         owner_context,
-        pit_get_ticks() + CAPABILITY64_DELEGATE_LEASE_TICKS);
+        1u);
 }
 
 u32 capability64_delegate_persistent(u32 source_handle, u32 requested_rights, u32 owner_context)
@@ -537,7 +546,7 @@ u32 capability64_delegate_persistent(u32 source_handle, u32 requested_rights, u3
         source_handle,
         requested_rights,
         owner_context,
-        CAPABILITY64_LEASE_PERMANENT);
+        0u);
 }
 
 u32 capability64_route(u32 handle, u32 required_rights, u32 caller_owner_id)
@@ -844,7 +853,8 @@ u32 capability64_live_count(void)
 
     for (index = 0u; index < CAPABILITY64_TABLE_LIMIT; ++index)
     {
-        if (g_capabilities[index].active != 0u)
+        if ((g_capabilities[index].active != 0u)
+            && !capability64_expire_if_needed(&g_capabilities[index]))
         {
             ++count;
         }
@@ -871,10 +881,8 @@ u32 capability64_live_for_endpoint_class(u32 endpoint_class)
             continue;
         }
 
-        if (capability64_record_expired(&g_capabilities[index]))
+        if (capability64_expire_if_needed(&g_capabilities[index]))
         {
-            capability64_clear(&g_capabilities[index]);
-            ++g_expiration_count;
             continue;
         }
 
@@ -908,10 +916,8 @@ u32 capability64_revoke_endpoint_class(u32 endpoint_class)
             continue;
         }
 
-        if (capability64_record_expired(&g_capabilities[index]))
+        if (capability64_expire_if_needed(&g_capabilities[index]))
         {
-            capability64_clear(&g_capabilities[index]);
-            ++g_expiration_count;
             continue;
         }
 

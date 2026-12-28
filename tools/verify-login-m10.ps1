@@ -39,14 +39,11 @@ if (-not $loginLine) {
     throw "M10 login verifier failed: no x64 drs-login telemetry line was observed."
 }
 
-# The wrong-password and rate-limit probe runs when signing in to an existing
-# account; a first-run boot creates the account and (per M131) reports neither.
-$firstRun = $loginLine -match ' first-run-setup 1 '
+# Boot telemetry describes the state at login; the lock happens later in the
+# QEMU-driven shell, not in an artificial boot probe.
 $labels = @(
     "drs-login-screen",
     "drs-login-auth-success",
-    "drs-session-lock",
-    "drs-session-unlock",
     "drs-session-authority-scoped",
     "user-store-nvme",
     "user-store-persistent",
@@ -55,15 +52,20 @@ $labels = @(
     "login-input-only",
     "desktop-blocked-pre-auth"
 )
-if (-not $firstRun) {
-    $labels += @("drs-login-wrong-password-denied", "drs-login-rate-limited")
-}
 foreach ($label in $labels) {
     Assert-M10Label -Line $loginLine -Label $label
 }
 
 if ($loginLine -notmatch ' user limitless home /HOME/LIMITLESS profile local-console') {
     throw "M10 login verifier failed: authenticated local-console principal/home grant was not observed."
+}
+
+if ($loginLine -notmatch ' drs-session-lock 0 drs-session-unlock 0 ') {
+    throw "M10 login verifier failed: boot telemetry claimed a lock before the lock command."
+}
+
+if (-not ($outputLines | Where-Object { $_ -match '\[x64\] session unlock denied' } | Select-Object -First 1)) {
+    throw "M10 login verifier failed: lock command did not reject the wrong password."
 }
 
 if (-not ($outputLines | Where-Object { $_ -match '^session unlocked$' } | Select-Object -First 1)) {

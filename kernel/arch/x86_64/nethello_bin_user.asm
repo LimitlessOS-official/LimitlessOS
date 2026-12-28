@@ -12,6 +12,7 @@ org 0
 %assign SERVICE_BLOCK 8
 %assign SERVICE_NETWORK 10
 
+%assign SYSCALL_GET_ARCH_BITS 9
 %assign SYSCALL_CAP_GRANT_SERVICE 31
 %assign SYSCALL_USERMODE_PROBE_EXIT 243
 %assign SYSCALL_CONSOLE_WRITE 267
@@ -62,10 +63,43 @@ user_start:
     cld
     sub rsp, STACK_BYTES
 
+    ; Negative tests precede normal app operations. Success telemetry is
+    ; reachable only if neither native ABI exposes the supervisor query.
+    mov eax, SYSCALL_GET_ARCH_BITS
+    xor ebx, ebx
+    xor ecx, ecx
+    xor edx, edx
+    int 0x80
+    cmp rax, -1
+    jne .fail
+    mov eax, SYSCALL_GET_ARCH_BITS
+    xor esi, esi
+    syscall
+    cmp rax, -1
+    jne .fail
+    mov ax, cs
+    and eax, 3
+    cmp eax, 3
+    jne .fail
+
+    ; The app must not acquire rights as another principal.
+    mov eax, SYSCALL_CAP_GRANT_SERVICE
+    mov ebx, SERVICE_CONSOLE
+    mov ecx, RIGHT_SEND_QUERY
+    xor edx, edx
+    int 0x80
+    cmp eax, INVALID_HANDLE
+    jne .fail
+
     grant_service SERVICE_CONSOLE
     cmp eax, INVALID_HANDLE
     je .fail
     mov r8d, eax
+
+    ; Only one live capability per allowed endpoint; no grant-table leaks.
+    grant_service SERVICE_CONSOLE
+    cmp eax, INVALID_HANDLE
+    jne .fail
 
     copy_literal hello_message, hello_message_len, MESSAGE_OFF
     mov eax, SYSCALL_CONSOLE_WRITE
@@ -126,6 +160,14 @@ user_start:
     int 0x80
     cmp eax, 1
     jne .fail
+
+    ; A closed socket is no longer in the app's resource set.
+    mov eax, SYSCALL_NET_SOCKET_RECV_STATUS
+    mov ebx, r10d
+    mov edx, OWNER_CONSOLE_CLIENT
+    int 0x80
+    test eax, eax
+    jnz .fail
 
     exit_with NETHELLO_RESULT, r11d
 

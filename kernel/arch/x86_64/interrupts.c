@@ -9,6 +9,7 @@
 #include "persona_audit_x64.h"
 #include "persona_x64.h"
 #include "windows_seh_x64.h"
+#include "windows_abi_x64.h"
 #endif
 #include "pic.h"
 #include "pit.h"
@@ -1183,6 +1184,29 @@ void interrupts64_dispatch(struct interrupt_frame64 *frame)
             usermode64_probe_complete(frame->rbx);
         }
 
+#ifdef LIMITLESS_X64_UEFI_KERNEL
+        /*
+         * Foreign processes use their own SYSCALL ABI. The controlled probe
+         * exit above remains available to the existing loader/shim tests,
+         * but foreign callers cannot reach Limitless-native service brokers.
+         */
+        if ((frame->cs & 0x3ull) == 0x3ull)
+        {
+            u32 persona_type = persona64_type(scheduler64_runqueue_current_pid());
+            if (persona_type == PERSONA64_TYPE_LINUX_ELF)
+            {
+                frame->rax = LINUX_ABI64_ERROR_RETURN(LINUX_ABI64_ENOSYS);
+                interrupt64_deliver_linux_signals_if_ready(frame);
+                return;
+            }
+            if ((persona_type == PERSONA64_TYPE_WINDOWS_PE)
+                || (persona_type == PERSONA64_TYPE_MACOS_MACHO))
+            {
+                frame->rax = WINDOWS_ABI64_STATUS_INVALID_SYSTEM_SERVICE;
+                return;
+            }
+        }
+#endif
         frame->rax = syscall64_dispatch(frame->rax, frame->rbx, frame->rcx, frame->rdx);
 #ifdef LIMITLESS_X64_UEFI_KERNEL
         interrupt64_deliver_linux_signals_if_ready(frame);

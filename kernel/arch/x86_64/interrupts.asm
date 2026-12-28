@@ -182,6 +182,8 @@ syscall64_native_invoke_asm:
     mov rdx, r8
     mov rsi, r9
     syscall
+global syscall64_native_kernel_return_site
+syscall64_native_kernel_return_site:
     pop rsi
     pop rbx
     ret
@@ -224,6 +226,12 @@ syscall64_native_entry:
     add rsp, 40
     pop rcx
     pop r11
+    ; SYSCALL does not preserve the caller's CS. Only the exact supervisor
+    ; wrapper return instruction is authorized to resume at CPL0. The
+    ; hardware-saved RIP cannot be supplied in a userspace argument.
+    lea r10, [rel syscall64_native_kernel_return_site]
+    cmp rcx, r10
+    jne .return_to_user
     cmp dword [rel syscall64_native_return_to_user], 0
     jne .return_to_user
     mov rdi, [rel syscall64_native_linux_rdi]
@@ -243,6 +251,13 @@ syscall64_native_entry:
     popfq
     jmp rcx
 .return_to_user:
+    ; Return on the trusted kernel stack; never switch to an untrusted RSP
+    ; before the privilege transition (including on an invalid user return).
+    push qword 0x2B
+    push qword [rel syscall64_native_user_rsp]
+    push r11
+    push qword 0x33
+    push rcx
     mov rdi, [rel syscall64_native_linux_rdi]
     mov rsi, [rel syscall64_native_linux_rsi]
     mov rdx, [rel syscall64_native_linux_rdx]
@@ -255,8 +270,7 @@ syscall64_native_entry:
     mov r13, [rel syscall64_native_user_r13]
     mov r14, [rel syscall64_native_user_r14]
     mov r15, [rel syscall64_native_user_r15]
-    mov rsp, [rel syscall64_native_user_rsp]
-    o64 sysret
+    iretq
 .switch_to_frame:
     mov rax, [rel syscall64_native_switch_ss]
     push rax
