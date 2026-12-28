@@ -21,3 +21,7 @@ done
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/native_app_policy_test.c -o "$work/native-app-policy"
 "$work/native-app-policy"
+"$cc" "${flags[@]}" -DLIMITLESS_X64_UEFI_KERNEL=1 \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/native_app_descriptor_test.c -o "$work/native-app-descriptor"
+"$work/native-app-descriptor"

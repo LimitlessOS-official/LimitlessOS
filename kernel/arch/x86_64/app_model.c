@@ -13,9 +13,9 @@
 
 #define APP64_DESCRIPTOR_AUTH_NETWORK 0x00000020u
 #define APP64_DESCRIPTOR_AUTH_CONSOLE 0x00000040u
-#define APP64_NETHELLO_EXECUTABLE_ID 20u
 #define APP64_NATIVE_MAPPED_BYTES 4096u
 #define APP64_NATIVE_NAME_BYTES 16u
+#define APP64_NATIVE_DESCRIPTOR_BYTES 256u
 
 struct app_model64_native_record
 {
@@ -204,62 +204,6 @@ static u32 app_model64_audit_format_rejection(u32 owner_id, u32 format_id)
         0xD4000000ull | (u64)format_id);
 }
 
-static u32 app_model64_line_decimal(
-    const u8 *descriptor,
-    u32 descriptor_bytes,
-    u32 *offset,
-    u32 *value_out)
-{
-    u32 value = 0u;
-    u32 cursor;
-    u32 digit_count = 0u;
-
-    if ((descriptor == (const u8 *)0)
-        || (offset == (u32 *)0)
-        || (value_out == (u32 *)0)
-        || (*offset >= descriptor_bytes))
-    {
-        return 0u;
-    }
-
-    cursor = *offset;
-    while (cursor < descriptor_bytes)
-    {
-        u8 ch = descriptor[cursor];
-
-        if ((ch >= (u8)'0') && (ch <= (u8)'9'))
-        {
-            value = (value * 10u) + (u32)(ch - (u8)'0');
-            ++digit_count;
-            ++cursor;
-            continue;
-        }
-
-        if (ch == (u8)'\r')
-        {
-            ++cursor;
-            continue;
-        }
-
-        if (ch == (u8)'\n')
-        {
-            ++cursor;
-            break;
-        }
-
-        return 0u;
-    }
-
-    if (digit_count == 0u)
-    {
-        return 0u;
-    }
-
-    *offset = cursor;
-    *value_out = value;
-    return 1u;
-}
-
 static u32 app_model64_line_span(
     const u8 *descriptor,
     u32 descriptor_bytes,
@@ -269,7 +213,7 @@ static u32 app_model64_line_span(
 {
     u32 cursor;
     u32 start;
-    u32 length;
+    u32 end;
 
     if ((descriptor == (const u8 *)0)
         || (offset == (u32 *)0)
@@ -286,21 +230,35 @@ static u32 app_model64_line_span(
         && (descriptor[cursor] != (u8)'\n')
         && (descriptor[cursor] != (u8)'\r'))
     {
+        /* Descriptor metadata is printable ASCII, not a binary container. */
+        if ((descriptor[cursor] < 0x20u) || (descriptor[cursor] > 0x7Eu))
+        {
+            return 0u;
+        }
         ++cursor;
     }
 
-    length = cursor - start;
-    while ((cursor < descriptor_bytes)
-        && ((descriptor[cursor] == (u8)'\n')
-            || (descriptor[cursor] == (u8)'\r')))
+    if (cursor == start)
+    {
+        return 0u;
+    }
+    end = cursor;
+    if ((cursor < descriptor_bytes) && (descriptor[cursor] == (u8)'\r'))
+    {
+        ++cursor;
+        if ((cursor == descriptor_bytes) || (descriptor[cursor] != (u8)'\n'))
+        {
+            return 0u;
+        }
+    }
+    if ((cursor < descriptor_bytes) && (descriptor[cursor] == (u8)'\n'))
     {
         ++cursor;
     }
-
     *offset = cursor;
     *start_out = start;
-    *length_out = length;
-    return (length != 0u) ? 1u : 0u;
+    *length_out = end - start;
+    return 1u;
 }
 
 static u32 app_model64_span_equals(
@@ -382,6 +340,7 @@ static u32 app_model64_parse_u32_span(
     const u8 *descriptor,
     u32 start,
     u32 length,
+    u32 allow_hex,
     u32 *value_out)
 {
     u32 value = 0u;
@@ -395,7 +354,7 @@ static u32 app_model64_parse_u32_span(
         return 0u;
     }
 
-    if ((length > 2u)
+    if ((allow_hex != 0u) && (length > 2u)
         && (descriptor[start] == (u8)'0')
         && ((descriptor[start + 1u] == (u8)'x')
             || (descriptor[start + 1u] == (u8)'X')))
@@ -429,7 +388,7 @@ static u32 app_model64_parse_u32_span(
             return 0u;
         }
 
-        if (digit >= base)
+        if ((digit >= base) || (value > (0xFFFFFFFFu - digit) / base))
         {
             return 0u;
         }
@@ -441,61 +400,99 @@ static u32 app_model64_parse_u32_span(
     return 1u;
 }
 
-static u32 app_model64_token_list_has(
+static u32 app_model64_line_decimal(
+    const u8 *descriptor,
+    u32 descriptor_bytes,
+    u32 *offset,
+    u32 *value_out)
+{
+    u32 start;
+    u32 length;
+
+    return app_model64_line_span(descriptor, descriptor_bytes, offset, &start, &length)
+        && app_model64_parse_u32_span(descriptor, start, length, 0u, value_out);
+}
+
+static u32 app_model64_capability_token(const u8 *descriptor, u32 start, u32 length)
+{
+    static const struct
+    {
+        const char *name;
+        u32 length;
+        u32 mask;
+    } tokens[] = {
+        {"console", 7u, APP64_NATIVE_CAPABILITY_CONSOLE},
+        {"network", 7u, APP64_NATIVE_CAPABILITY_NETWORK},
+        {"filesystem", 10u, APP64_NATIVE_CAPABILITY_FILESYSTEM},
+        {"ramfs", 5u, APP64_NATIVE_CAPABILITY_FILESYSTEM},
+        {"storage", 7u, APP64_NATIVE_CAPABILITY_STORAGE},
+        {"block", 5u, APP64_NATIVE_CAPABILITY_STORAGE}
+    };
+    u32 index;
+
+    for (index = 0u; index < (u32)(sizeof(tokens) / sizeof(tokens[0])); ++index)
+    {
+        if (app_model64_span_equals(descriptor, start, length,
+                (const u8 *)tokens[index].name, tokens[index].length) != 0u)
+        {
+            return tokens[index].mask;
+        }
+    }
+    return 0u;
+}
+
+static u32 app_model64_parse_capability_list(
     const u8 *descriptor,
     u32 start,
     u32 length,
-    const char *token)
+    u32 *mask_out)
 {
+    u32 mask = 0u;
     u32 cursor = 0u;
-    u32 token_length = 0u;
-
-    if ((descriptor == (const u8 *)0) || (token == 0))
-    {
-        return 0u;
-    }
-
-    while (token[token_length] != '\0')
-    {
-        ++token_length;
-    }
 
     while (cursor < length)
     {
         u32 token_start;
-        u32 token_bytes;
+        u32 token_end;
+        u32 token_mask;
 
-        while ((cursor < length)
-            && ((descriptor[start + cursor] == (u8)',')
-                || (descriptor[start + cursor] == (u8)' ')
-                || (descriptor[start + cursor] == (u8)'\t')))
+        while ((cursor < length) && (descriptor[start + cursor] == (u8)' '))
         {
             ++cursor;
         }
-
         token_start = cursor;
-        while ((cursor < length)
-            && (descriptor[start + cursor] != (u8)',')
-            && (descriptor[start + cursor] != (u8)' ')
-            && (descriptor[start + cursor] != (u8)'\t'))
+        while ((cursor < length) && (descriptor[start + cursor] != (u8)','))
         {
             ++cursor;
         }
-
-        token_bytes = cursor - token_start;
-        if ((token_bytes == token_length)
-            && (app_model64_span_equals(
-                    descriptor,
-                    start + token_start,
-                    token_bytes,
-                    (const u8 *)token,
-                    token_length) != 0u))
+        token_end = cursor;
+        while ((token_end > token_start) && (descriptor[start + token_end - 1u] == (u8)' '))
         {
-            return 1u;
+            --token_end;
+        }
+        token_mask = app_model64_capability_token(
+            descriptor, start + token_start, token_end - token_start);
+        if ((token_mask == 0u) || ((mask & token_mask) != 0u))
+        {
+            return 0u;
+        }
+        mask |= token_mask;
+
+        if (cursor < length)
+        {
+            ++cursor;
+            if (cursor == length)
+            {
+                return 0u;
+            }
         }
     }
-
-    return 0u;
+    if (mask == 0u)
+    {
+        return 0u;
+    }
+    *mask_out = mask;
+    return 1u;
 }
 
 static u32 app_model64_binary_name_matches(
@@ -543,10 +540,8 @@ static u32 app_model64_parse_native_descriptor(
     u32 descriptor_bytes)
 {
     u32 offset = 0u;
-    u32 usage_start = 0u;
-    u32 usage_length = 0u;
-    u32 category_start = 0u;
-    u32 category_length = 0u;
+    u32 display_text_start = 0u;
+    u32 display_text_length = 0u;
     u32 saw_name = 0u;
     u32 saw_binary = 0u;
     u32 saw_payload = 0u;
@@ -559,6 +554,7 @@ static u32 app_model64_parse_native_descriptor(
         || (app_name_bytes > APP64_NATIVE_NAME_BYTES)
         || (descriptor == (const u8 *)0)
         || (descriptor_bytes == 0u)
+        || (descriptor_bytes > APP64_NATIVE_DESCRIPTOR_BYTES)
         || (app_model64_line_decimal(
                 descriptor,
                 descriptor_bytes,
@@ -583,14 +579,14 @@ static u32 app_model64_parse_native_descriptor(
                 descriptor,
                 descriptor_bytes,
                 &offset,
-                &usage_start,
-                &usage_length) == 0u)
+                &display_text_start,
+                &display_text_length) == 0u)
         || (app_model64_line_span(
                 descriptor,
                 descriptor_bytes,
                 &offset,
-                &category_start,
-                &category_length) == 0u))
+                &display_text_start,
+                &display_text_length) == 0u))
     {
         return 0u;
     }
@@ -598,9 +594,7 @@ static u32 app_model64_parse_native_descriptor(
     if ((g_native_app.executable_id == 0u)
         || (g_native_app.authority_mask == 0u)
         || (g_native_app.argument_policy == 0u)
-        || (g_native_app.launch_binding == 0u)
-        || (usage_length == 0u)
-        || (category_length == 0u))
+        || (g_native_app.launch_binding == 0u))
     {
         return 0u;
     }
@@ -619,7 +613,7 @@ static u32 app_model64_parse_native_descriptor(
                 &line_start,
                 &line_length) == 0u)
         {
-            break;
+            return 0u;
         }
 
         if (app_model64_line_value(
@@ -630,12 +624,12 @@ static u32 app_model64_parse_native_descriptor(
                 &value_start,
                 &value_length) != 0u)
         {
-            if (app_model64_span_equals(
+            if ((saw_name != 0u) || (app_model64_span_equals(
                     descriptor,
                     value_start,
                     value_length,
                     app_name,
-                    app_name_bytes) == 0u)
+                    app_name_bytes) == 0u))
             {
                 return 0u;
             }
@@ -651,12 +645,12 @@ static u32 app_model64_parse_native_descriptor(
                 &value_start,
                 &value_length) != 0u)
         {
-            if (app_model64_binary_name_matches(
+            if ((saw_binary != 0u) || (app_model64_binary_name_matches(
                     app_name,
                     app_name_bytes,
                     descriptor,
                     value_start,
-                    value_length) == 0u)
+                    value_length) == 0u))
             {
                 return 0u;
             }
@@ -673,11 +667,12 @@ static u32 app_model64_parse_native_descriptor(
                 &value_start,
                 &value_length) != 0u)
         {
-            if (app_model64_parse_u32_span(
+            if ((saw_payload != 0u) || (app_model64_parse_u32_span(
                     descriptor,
                     value_start,
                     value_length,
-                    &g_native_app.payload_slot) == 0u)
+                    1u,
+                    &g_native_app.payload_slot) == 0u))
             {
                 return 0u;
             }
@@ -693,11 +688,12 @@ static u32 app_model64_parse_native_descriptor(
                 &value_start,
                 &value_length) != 0u)
         {
-            if (app_model64_parse_u32_span(
+            if ((saw_entry != 0u) || (app_model64_parse_u32_span(
                     descriptor,
                     value_start,
                     value_length,
-                    &g_native_app.entry_result) == 0u)
+                    1u,
+                    &g_native_app.entry_result) == 0u))
             {
                 return 0u;
             }
@@ -713,11 +709,12 @@ static u32 app_model64_parse_native_descriptor(
                 &value_start,
                 &value_length) != 0u)
         {
-            if (app_model64_parse_u32_span(
+            if ((saw_success != 0u) || (app_model64_parse_u32_span(
                     descriptor,
                     value_start,
                     value_length,
-                    &g_native_app.success_result) == 0u)
+                    1u,
+                    &g_native_app.success_result) == 0u))
             {
                 return 0u;
             }
@@ -733,50 +730,19 @@ static u32 app_model64_parse_native_descriptor(
                 &value_start,
                 &value_length) != 0u)
         {
-            if (app_model64_token_list_has(
-                    descriptor,
-                    value_start,
-                    value_length,
-                    "console") != 0u)
+            if ((saw_capabilities != 0u)
+                || (app_model64_parse_capability_list(
+                        descriptor, value_start, value_length,
+                        &g_native_app.capability_mask) == 0u))
             {
-                g_native_app.capability_mask |= APP64_NATIVE_CAPABILITY_CONSOLE;
-            }
-            if (app_model64_token_list_has(
-                    descriptor,
-                    value_start,
-                    value_length,
-                    "network") != 0u)
-            {
-                g_native_app.capability_mask |= APP64_NATIVE_CAPABILITY_NETWORK;
-            }
-            if ((app_model64_token_list_has(
-                    descriptor,
-                    value_start,
-                    value_length,
-                    "filesystem") != 0u)
-                || (app_model64_token_list_has(
-                    descriptor,
-                    value_start,
-                    value_length,
-                    "ramfs") != 0u))
-            {
-                g_native_app.capability_mask |= APP64_NATIVE_CAPABILITY_FILESYSTEM;
-            }
-            if ((app_model64_token_list_has(
-                    descriptor,
-                    value_start,
-                    value_length,
-                    "storage") != 0u)
-                || (app_model64_token_list_has(
-                    descriptor,
-                    value_start,
-                    value_length,
-                    "block") != 0u))
-            {
-                g_native_app.capability_mask |= APP64_NATIVE_CAPABILITY_STORAGE;
+                return 0u;
             }
             saw_capabilities = 1u;
+            continue;
         }
+
+        /* Unknown keys, empty values and malformed lines are not metadata. */
+        return 0u;
     }
 
     if ((saw_name == 0u)
@@ -812,8 +778,6 @@ static u32 app_model64_parse_native_descriptor(
         g_native_app.flags |= APP64_NETHELLO_FLAG_NETWORK_DECLARED;
     }
 
-    (void)usage_start;
-    (void)category_start;
     return 1u;
 }
 
@@ -859,6 +823,7 @@ u32 app_model64_stage_native_app(
         || (app_name_bytes > APP64_NATIVE_NAME_BYTES)
         || (descriptor == (const u8 *)0)
         || (descriptor_bytes == 0u)
+        || (descriptor_bytes > APP64_NATIVE_DESCRIPTOR_BYTES)
         || (binary == 0)
         || (binary_bytes == 0u)
         || (binary_checksum == 0u))
