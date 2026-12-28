@@ -15,6 +15,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  host-regressions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run capability and authentication regression tests
+        run: bash tools/verify-host.sh
+
   product:
     runs-on: windows-latest
     timeout-minutes: 90

@@ -41208,9 +41208,6 @@ void kernel_main64_scaffold(const struct boot_info *boot_info)
     }
     record_boot_duration_ticks(BOOT_DIAG64_TIMING_LOGIN, "login", boot_stage_start_ticks);
     kernel_stage_marker(boot_info, "LOGIN OK");
-    boot_stage_start_ticks = pit_get_ticks();
-    auth64_controlled_lock_probe();
-    record_boot_duration_ticks(BOOT_DIAG64_TIMING_LOCK_PROBE, "lock-probe", boot_stage_start_ticks);
 #endif
     log_login_surface();
 #if LIMITLESS_EXPERIMENTAL_RUNTIME_ENABLED || LIMITLESS_BUILD_PROFILE_PRODUCT

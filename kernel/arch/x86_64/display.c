@@ -4269,6 +4269,12 @@ u32 display64_compositor_update_cursor(u32 cursor_x, u32 cursor_y, u32 buttons)
         return 0u;
     }
 
+#if defined(LIMITLESS_X64_UEFI_KERNEL) && LIMITLESS_X64_UEFI_KERNEL
+    if (auth64_keyboard_capture_active() != 0u)
+    {
+        return 0u;
+    }
+#endif
     display64_compositor_clamp_cursor(&cursor_x, &cursor_y);
     buttons &= 0x7u;
     if ((g_display_compositor_cursor_drawn_valid != 0u)
@@ -8264,6 +8270,12 @@ u32 display64_wm_process_mouse_event(u32 x, u32 y, u32 buttons, s32 dx, s32 dy)
     }
 
 #if defined(LIMITLESS_X64_UEFI_KERNEL) && LIMITLESS_X64_UEFI_KERNEL
+    /* The authentication screen owns the session, including pointer input. */
+    if (auth64_keyboard_capture_active() != 0u)
+    {
+        g_display_wm_last_buttons = buttons;
+        return 0u;
+    }
     if (right_pressed != 0u)
     {
         struct display64_window *right_window = display64_wm_hit_window(x, y);
@@ -9298,6 +9310,12 @@ u32 display64_wm_process_mouse_wheel(s32 wheel_delta)
         return 0u;
     }
 
+#if defined(LIMITLESS_X64_UEFI_KERNEL) && LIMITLESS_X64_UEFI_KERNEL
+    if (auth64_keyboard_capture_active() != 0u)
+    {
+        return 0u;
+    }
+#endif
     window = display64_wm_hit_window(g_display_compositor_cursor_x, g_display_compositor_cursor_y);
     if (window == 0)
     {

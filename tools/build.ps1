@@ -701,6 +701,9 @@ function Build-X64Scaffold
     if ($scaffoldSplitSources.Count -lt 10) {
         throw "x86_64 scaffold split sources are incomplete."
     }
+    # scaffold.c includes the fragments in their required order. Compiling
+    # them separately only emitted unused anchor functions into both images.
+    $commonSources = @($commonSources | Where-Object { $_.Name -notlike "scaffold_*.c" })
     $commonSources = @($commonSources | Where-Object { ($_.Name -ne "network_disabled.c") -and ($_.Name -ne "network_socket.c") -and ($_.Name -ne "app_model.c") })
     $commonSources = @($commonSources | Where-Object { $_.Name -ne "package_signing.c" })
     $commonSources = @($commonSources | Where-Object { $_.Name -ne "identity.c" })

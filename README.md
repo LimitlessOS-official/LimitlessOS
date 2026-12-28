@@ -6,7 +6,7 @@ Its long-term purpose is to run software from several major OS ecosystems as fir
 
 ## Where it stands
 
-Current milestone: **M194** (see [docs/status.md](docs/status.md) for the full picture).
+Current milestone: **M204** (see [docs/status.md](docs/status.md) for the full picture).
 
 | Area | State |
 |---|---|
@@ -44,6 +44,10 @@ Run the desktop in a window, rebuilding first whenever sources changed:
 .\tools\run-desktop.ps1                 # or create a desktop icon once:
 .\tools\install-desktop-shortcut.ps1
 ```
+
+On a Linux host, run the fast capability/authentication unit tests with
+`bash tools/verify-host.sh`. This is not a replacement for the Windows-host
+Product build or the QEMU gates.
 
 The build prints every budget (BIOS sectors, UEFI kernel bytes, low-window reserve, FAT image headroom) and fails if a hard limit is crossed. See [docs/budgets.md](docs/budgets.md).
 

@@ -6,7 +6,6 @@
 void auth64_init(void);
 u32 auth64_run_login_gate(void);
 u32 auth64_lock_session(void);
-void auth64_controlled_lock_probe(void);
 
 u32 auth64_login_screen(void);
 u32 auth64_first_run_setup(void);
